@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +51,9 @@ fun PlayerView(
     val doubleTapSeekState by controller.doubleTapSeekState.collectAsState()
 
     var activeMenu by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(isLandscape) {
+        if (!isLandscape) activeMenu = null
+    }
 
     // Physical Back Button navigation priority:
     // 1. If side menu is open, back closes the menu
@@ -79,9 +83,10 @@ fun PlayerView(
         }
     }
 
-    DisposableEffect(controller.player) {
+    DisposableEffect(controller.player, activity) {
+        controller.onPlayerViewCreated(activity)
         onDispose {
-            controller.player.pause()
+            controller.onPlayerViewDisposed(activity)
             controller.player.detachSurface()
         }
     }
@@ -108,43 +113,76 @@ fun PlayerView(
                 if (!playbackState.isControlsLocked && activeMenu == null) {
                     var dragMode = 0 // 0: None, 1: Horizontal Slide Seek, 2: Vertical Gesture
                     var slideStartPosMs = 0L
+                    var slidePreviewStartPosMs = 0L
+                    var slideDurationMs = 0L
                     var slideDragDistanceX = 0f
-                    val totalDuration = playbackState.durationMs.coerceAtLeast(1L)
+                    var slideDragDistanceY = 0f
 
                     detectDragGestures(
                         onDragStart = {
                             dragMode = 0
+                            slideDragDistanceX = 0f
+                            slideDragDistanceY = 0f
+                            val latest = controller.player.playbackState.value
+                            slideStartPosMs = latest.positionMs
+                            slidePreviewStartPosMs = SlideSeekMath.previewStartPositionMs(
+                                slideStartPosMs
+                            )
+                            slideDurationMs = latest.durationMs
                         },
                         onDragEnd = {
                             if (dragMode == 1) {
-                                controller.onSlideSeekEnd()
+                                // Cloudstream recalculates from the original start on release.
+                                val finalTargetMs = SlideSeekMath.calculateTargetMs(
+                                    startPositionMs = slideStartPosMs,
+                                    durationMs = slideDurationMs,
+                                    horizontalDistancePx = slideDragDistanceX,
+                                    viewportWidthPx = size.width.toFloat()
+                                )
+                                controller.onSlideSeekEnd(finalTargetMs)
                             }
                             dragMode = 0
                         },
                         onDragCancel = {
                             if (dragMode == 1) {
-                                controller.onSlideSeekEnd()
+                                controller.onSlideSeekCancel()
                             }
                             dragMode = 0
                         },
                         onDrag = { change, dragAmount ->
+                            var startedSlideOnThisEvent = false
                             if (dragMode == 0) {
-                                if (abs(dragAmount.x) > abs(dragAmount.y) * 1.1f && abs(dragAmount.x) > 6f) {
+                                slideDragDistanceX += dragAmount.x
+                                slideDragDistanceY += dragAmount.y
+                                if (abs(slideDragDistanceX) > abs(slideDragDistanceY) * 1.1f &&
+                                    abs(slideDragDistanceX) > 6f
+                                ) {
                                     dragMode = 1
-                                    slideStartPosMs = playbackState.positionMs
-                                    slideDragDistanceX = 0f
-                                    controller.onSlideSeekStart()
-                                } else if (abs(dragAmount.y) > abs(dragAmount.x) * 1.1f && abs(dragAmount.y) > 6f) {
+                                    startedSlideOnThisEvent = true
+                                    controller.onSlideSeekStart(slideStartPosMs)
+                                } else if (abs(slideDragDistanceY) > abs(slideDragDistanceX) * 1.1f &&
+                                    abs(slideDragDistanceY) > 6f
+                                ) {
                                     dragMode = 2
                                 }
                             }
 
                             if (dragMode == 1) {
                                 change.consume()
-                                slideDragDistanceX += dragAmount.x
-                                val deltaMs = ((slideDragDistanceX / size.width.toFloat()) * 60_000f).toLong()
-                                val targetMs = (slideStartPosMs + deltaMs).coerceIn(0L, totalDuration)
-                                val fraction = (targetMs.toFloat() / totalDuration.toFloat()).coerceIn(0f, 1f)
+                                if (!startedSlideOnThisEvent) {
+                                    slideDragDistanceX += dragAmount.x
+                                }
+                                val targetMs = SlideSeekMath.calculateTargetMs(
+                                    startPositionMs = slidePreviewStartPosMs,
+                                    durationMs = slideDurationMs,
+                                    horizontalDistancePx = slideDragDistanceX,
+                                    viewportWidthPx = size.width.toFloat()
+                                )
+                                val fraction = if (slideDurationMs > 0L) {
+                                    (targetMs.toDouble() / slideDurationMs.toDouble()).toFloat().coerceIn(0f, 1f)
+                                } else {
+                                    0f
+                                }
                                 controller.onSlideSeek(targetMs, fraction)
                             } else if (dragMode == 2) {
                                 change.consume()
@@ -211,6 +249,7 @@ fun PlayerView(
             onTogglePlayPause = { controller.player.togglePlayPause() },
             onSeek = { targetMs -> controller.player.seekTo(targetMs) },
             onSeekRelative = { deltaSec -> controller.player.seekRelative(deltaSec) },
+            onSeekStep = { isForward -> controller.onDoubleTapSeek(isForward) },
             onSetSpeed = { speed -> controller.player.setSpeed(speed) },
             onSelectAspectRatio = { mode -> controller.player.videoRenderer.setAspectRatioMode(mode) },
             onCycleAspectRatio = { controller.player.videoRenderer.cycleAspectRatioMode() },
